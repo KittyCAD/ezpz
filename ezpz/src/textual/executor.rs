@@ -464,7 +464,7 @@ impl ConstraintSystem<'_> {
         crate::solve(&self.constraints, self.initial_guesses.variables(), config)
     }
 
-    fn solve_no_metadata_inner<A: Analysis>(
+    pub(crate) fn solve_no_metadata_inner<A: Analysis>(
         &self,
         config: Config,
     ) -> Result<SolveOutcomeAnalysis<A>, FailureOutcome> {
