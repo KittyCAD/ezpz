@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::{collections::HashSet, sync::Mutex};
 
 use faer::Side;
 use faer::sparse::{Pair, SparseColMatRef, SymbolicSparseColMat, linalg::solvers::SymbolicLlt};
@@ -123,6 +123,8 @@ struct JacobianCache {
     /// The values which belong in that symbolic matrix, sorted in column-major order.
     /// Must be column-major because faer expects that.
     vals: Vec<f64>,
+    /// Current offset within each sorted column during assembly.
+    offsets: Vec<usize>,
 }
 
 /// The problem to actually solve.
@@ -150,6 +152,7 @@ fn validate_variables(
             guesses: initial_values.len(),
         });
     }
+    let mut known_variables = None;
     let mut row0 = Vec::with_capacity(NONZEROES_PER_ROW);
     let mut row1 = Vec::with_capacity(NONZEROES_PER_ROW);
     let mut row2 = Vec::with_capacity(NONZEROES_PER_ROW);
@@ -160,27 +163,18 @@ fn validate_variables(
         constraint
             .constraint
             .nonzeroes(&mut row0, &mut row1, &mut row2);
-        for v in &row0 {
-            if !all_variables.contains(v) {
-                return Err(NonLinearSystemError::MissingGuess {
-                    constraint_id: constraint.id,
-                    variable: *v,
-                });
+        for &v in row0.iter().chain(&row1).chain(&row2) {
+            // IDs usually match their positions. Only build a set for lookups
+            // that cannot be confirmed directly (sparse or reordered IDs).
+            if all_variables.get(v as usize) == Some(&v) {
+                continue;
             }
-        }
-        for v in &row1 {
-            if !all_variables.contains(v) {
+            let known = known_variables
+                .get_or_insert_with(|| all_variables.iter().copied().collect::<HashSet<_>>());
+            if !known.contains(&v) {
                 return Err(NonLinearSystemError::MissingGuess {
                     constraint_id: constraint.id,
-                    variable: *v,
-                });
-            }
-        }
-        for v in &row2 {
-            if !all_variables.contains(v) {
-                return Err(NonLinearSystemError::MissingGuess {
-                    constraint_id: constraint.id,
-                    variable: *v,
+                    variable: v,
                 });
             }
         }
@@ -260,6 +254,7 @@ impl<'c> Model<'c> {
         )?;
 
         let jc = JacobianCache {
+            offsets: vec![0; num_cols],
             vals: vec![0.0; sym.compute_nnz()], // We have a nonzero count util.
             sym,
         };
@@ -361,9 +356,7 @@ impl Model<'_> {
         // Jacobian assembly), we need to zero out the Jacobian values first.
         self.jacobian_cache.vals.fill(0.0);
 
-        // Allocate some scratch space for the Jacobian calculations, so that we can
-        // do one allocation here and then won't need any allocations per-row or per-column.
-        // TODO: Should this be stored in the model?
+        self.jacobian_cache.offsets.fill(0);
 
         // Build values by iterating through constraints in the same order as their construction.
         let mut row_num = 0;
@@ -408,14 +401,17 @@ impl Model<'_> {
                     }
                     let col = self.layout.index_of(jacobian_var.id);
 
-                    // Find where this (row_num, col) entry should go in the sparse structure.
-                    let mut col_range = self.jacobian_cache.sym.col_range(col);
-                    let row_indices = self.jacobian_cache.sym.row_idx();
-
-                    // Search for our row within this column's entries.
-                    let idx = col_range.find(|idx| row_indices[*idx] == this_row).unwrap();
-                    // Found the right position; accumulate the partials.
-                    self.jacobian_cache.vals[idx] += weighted_partial;
+                    // Rows arrive in order. Stay on a match so repeated partials
+                    // for the same cell accumulate, skipping only earlier rows.
+                    let cache = &mut self.jacobian_cache;
+                    let range = cache.sym.col_range(col);
+                    let rows = &cache.sym.row_idx()[range.clone()];
+                    let offset = &mut cache.offsets[col];
+                    while rows[*offset] < this_row {
+                        *offset += 1;
+                    }
+                    assert_eq!(rows[*offset], this_row);
+                    cache.vals[range.start + *offset] += weighted_partial;
                 }
             }
         }
@@ -444,6 +440,69 @@ impl Model<'_> {
 mod tests {
     use super::*;
     use crate::datatypes::inputs::DatumPoint;
+
+    #[test]
+    fn validates_sparse_ids_in_constraint_order() {
+        let constraint = Constraint::ScalarEqual(Id::MAX, 17);
+        let entries = [ConstraintEntry {
+            constraint: &constraint,
+            id: 7,
+            priority: 0,
+            weight: 1.0,
+        }];
+        validate_variables(&entries, &[17, Id::MAX], &[0.0; 2]).expect("both IDs are present");
+        assert!(matches!(
+            validate_variables(&entries, &[0], &[]),
+            Err(NonLinearSystemError::WrongNumberGuesses {
+                labels: 1,
+                guesses: 0
+            })
+        ));
+        assert!(matches!(
+            validate_variables(&entries, &[0], &[0.0]),
+            Err(NonLinearSystemError::MissingGuess {
+                constraint_id: 7,
+                variable: Id::MAX
+            })
+        ));
+    }
+
+    #[test]
+    fn refreshes_tall_column_with_repeated_partials() {
+        // The first row aliases both variables, so its two partials cancel.
+        let constraints: Vec<_> = (0..512).map(|i| Constraint::ScalarEqual(0, i)).collect();
+        let entries: Vec<_> = constraints
+            .iter()
+            .enumerate()
+            .map(|(id, constraint)| ConstraintEntry {
+                constraint,
+                id,
+                priority: 0,
+                weight: (id + 1) as f64,
+            })
+            .collect();
+        let values = vec![0.0; constraints.len()];
+        let mut model = Model::new(
+            &entries,
+            (0..512).collect(),
+            values.clone(),
+            Config::default(),
+        )
+        .expect("valid hub model");
+        let mut expected = vec![0.0];
+        expected.extend(entries[1..].iter().map(|entry| entry.weight));
+        expected.extend(entries[1..].iter().map(|entry| -entry.weight));
+
+        for _ in 0..2 {
+            model.refresh_jacobian(&values);
+            let cache = &model.jacobian_cache;
+            assert_eq!(
+                &cache.sym.row_idx()[cache.sym.col_range(0)],
+                &(0..512).collect::<Vec<_>>()
+            );
+            assert_eq!(cache.vals, expected);
+        }
+    }
 
     #[test]
     fn reports_missing_guess_for_second_row_ids() {
