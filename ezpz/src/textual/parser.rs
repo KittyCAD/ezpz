@@ -18,7 +18,7 @@ use super::{
 };
 use winnow::{
     ModalResult as WResult,
-    ascii::{digit1, newline, space0},
+    ascii::{digit1, line_ending as newline, space0},
     combinator::{alt, delimited, opt, separated},
     error::{ContextError, ErrMode},
     prelude::*,
