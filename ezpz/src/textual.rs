@@ -44,6 +44,7 @@ impl FromStr for Problem {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.strip_prefix('\u{feff}').unwrap_or(s);
         parse_problem.parse(s).map_err(|e| e.to_string())
     }
 }
@@ -80,6 +81,29 @@ impl PartialEq<String> for Label {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_problem_line_endings_and_bom() -> Result<(), String> {
+        let lf = include_str!("../../test_cases/tiny/problem.md").replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let expected = lf.parse::<Problem>()?;
+        for text in [lf.as_str(), lf.trim_end(), crlf.as_str(), crlf.trim_end()] {
+            for prefix in ["", "\u{feff}"] {
+                let parsed = format!("{prefix}{text}").parse::<Problem>()?;
+                assert_eq!(parsed.inner_points, expected.inner_points);
+                assert_eq!(parsed.point_guesses, expected.point_guesses);
+            }
+        }
+
+        for invalid in [
+            lf.replacen('\n', "\r", 1),
+            lf.replacen('\n', "\n\u{feff}", 1),
+            format!("\u{feff}\u{feff}{lf}"),
+        ] {
+            invalid.parse::<Problem>().expect_err("stray CR or BOM");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_label() {
